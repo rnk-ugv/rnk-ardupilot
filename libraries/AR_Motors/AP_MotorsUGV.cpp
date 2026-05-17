@@ -118,6 +118,22 @@ const AP_Param::GroupInfo AP_MotorsUGV::var_info[] = {
     // @User: Advanced
     AP_GROUPINFO("THST_ASYM", 14, AP_MotorsUGV, _thrust_asymmetry, 1.0f),
 
+    // @Param: SS_PIV_THR
+    // @DisplayName: Skid Steer Pivot Throttle Threshold
+    // @Description: Absolute throttle (0..1) below which tank-style pivot turning is blended in. Above this threshold the inner side is constrained per MOT_SS_T2S_COEF so that neither wheel stops or reverses during a turn. Set to 0 to disable this mixer entirely and use stock skid-steer behaviour. Symmetric for forward and reverse throttle. Only applies to skid steering vehicles.
+    // @Range: 0.0 1.0
+    // @Increment: 0.01
+    // @User: Advanced
+    AP_GROUPINFO("SS_PIV_THR", 15, AP_MotorsUGV, _ss_pivot_thr, 0.0f),
+
+    // @Param: SS_T2S_COEF
+    // @DisplayName: Skid Steer Throttle-to-Steer Coefficient
+    // @Description: Fraction of throttle preserved on the inner side when in drive mode (|throttle| above MOT_SS_PIV_THR). 0.0 = inner side may drop to zero (but not reverse). 0.5 = inner side stays at least at 50% of throttle. 1.0 = inner side equals throttle so steering has no effect. Useful on heavy vehicles to keep both sides pulling under load or on inclines. Only used when MOT_SS_PIV_THR > 0.
+    // @Range: 0.0 1.0
+    // @Increment: 0.05
+    // @User: Advanced
+    AP_GROUPINFO("SS_T2S_COEF", 16, AP_MotorsUGV, _ss_t2s_coef, 0.0f),
+
     AP_GROUPEND
 };
 
@@ -899,8 +915,35 @@ void AP_MotorsUGV::output_skid_steering(bool armed, float steering, float thrott
     }
 
     // add in throttle and steering
-    float motor_left = throttle_scaled + steering_scaled;
-    float motor_right = throttle_scaled - steering_scaled;
+    float motor_left;
+    float motor_right;
+    const float ss_pivot_thr = _ss_pivot_thr;
+    if (is_positive(ss_pivot_thr)) {
+        // Heavy-vehicle skid mixer: blend between tank (pivot) mode and drive mode.
+        // In drive mode each side is floored at throttle*COEF in the throttle direction
+        // so neither side stops or reverses during a turn -- both wheels keep pulling.
+        // Tank mode is fully active when throttle == 0 and phases out linearly as
+        // |throttle| approaches MOT_SS_PIV_THR. Symmetric for forward and reverse.
+        const float ss_coef = constrain_float(_ss_t2s_coef, 0.0f, 1.0f);
+        const float raw_left = throttle_scaled + steering_scaled;
+        const float raw_right = throttle_scaled - steering_scaled;
+        const float drive_floor = throttle_scaled * ss_coef;
+        float drive_left;
+        float drive_right;
+        if (!is_negative(throttle_scaled)) {
+            drive_left  = MAX(raw_left,  drive_floor);
+            drive_right = MAX(raw_right, drive_floor);
+        } else {
+            drive_left  = MIN(raw_left,  drive_floor);
+            drive_right = MIN(raw_right, drive_floor);
+        }
+        const float blend = constrain_float(1.0f - (fabsf(throttle_scaled) / ss_pivot_thr), 0.0f, 1.0f);
+        motor_left  = blend * raw_left  + (1.0f - blend) * drive_left;
+        motor_right = blend * raw_right + (1.0f - blend) * drive_right;
+    } else {
+        motor_left  = throttle_scaled + steering_scaled;
+        motor_right = throttle_scaled - steering_scaled;
+    }
 
     // Apply asymmetry correction
     if (is_negative(motor_right)) {

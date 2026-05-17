@@ -209,6 +209,8 @@ private:
     AP_Float _vector_angle_max;  // angle between steering's middle position and maximum position when using vectored thrust.  zero to disable vectored thrust
     AP_Float _speed_scale_base;  // speed above which steering is scaled down when using regular steering/throttle vehicles.  zero to disable speed scaling
     AP_Float _steering_throttle_mix; // Steering vs Throttle priorisation.  Higher numbers prioritise steering, lower numbers prioritise throttle.  Only valid for Skid Steering vehicles
+    AP_Float _ss_pivot_thr;  // |throttle| (0..1) below which tank-style pivot is blended in; 0 disables the heavy-vehicle skid mixer
+    AP_Float _ss_t2s_coef;   // fraction of throttle preserved on the inner side in drive mode (0..1)
 
     // internal variables
     float   _steering;  // requested steering as a value from -4500 to +4500
