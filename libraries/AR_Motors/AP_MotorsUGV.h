@@ -13,6 +13,14 @@ public:
     // singleton support
     static AP_MotorsUGV    *get_singleton(void) { return _singleton; }
 
+    // heavy-vehicle skid mixer drive modes (MOT_SS_DRV_MODE)
+    enum class SkidDriveMode : int8_t {
+        DISABLED = 0,       // stock skid-steer mixer
+        FLOOR = 1,          // inner side floored at throttle*COEF, outer side untouched
+        SPEED_KEEP = 2,     // as FLOOR, outer side reduced so average equals throttle
+        OUTER_THROTTLE = 3, // outer side equals throttle, inner side scaled with steering
+    };
+
     enum motor_test_order {
         MOTOR_TEST_THROTTLE = 1,
         MOTOR_TEST_STEERING = 2,
@@ -88,6 +96,9 @@ public:
 
     // true if vehicle is capable of skid steering
     bool have_skid_steering() const;
+
+    // true if the heavy skid mixer needs the pilot throttle and steering without saturation normalisation
+    bool pilot_input_normalisation_disabled() const { return _ss_drv_mode == (int8_t)SkidDriveMode::OUTER_THROTTLE; }
 
     // true if vehicle has vectored thrust (i.e. boat with motor on steering servo)
     bool have_vectored_thrust() const { return is_positive(_vector_angle_max); }
@@ -222,6 +233,7 @@ private:
     AP_Float _batt_power_time_constant;    // Time constant used to limit the battery power
     AP_Float _ss_pivot_thr;  // |throttle| (0..1) below which tank-style pivot is blended in; 0 disables the heavy-vehicle skid mixer
     AP_Float _ss_t2s_coef;   // fraction of throttle preserved on the inner side in drive mode (0..1)
+    AP_Int8  _ss_drv_mode;   // heavy skid mixer drive mode, see SkidDriveMode; 0 disables the mixer
 
     // internal variables
     float   _steering;  // requested steering as a value from -4500 to +4500
