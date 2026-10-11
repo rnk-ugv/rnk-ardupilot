@@ -5709,6 +5709,244 @@ Brakes have negligible effect (with=%0.2fm without=%0.2fm delta=%0.2fm)
         self.zero_throttle()
         self.disarm_vehicle()
 
+    def get_skid_steer_outputs(self):
+        '''return settled (left, right) skid-steer outputs, scaled -1..1'''
+        self.delay_sim_time(1)
+        self.drain_mav()
+        m = self.assert_receive_message('SERVO_OUTPUT_RAW', timeout=2)
+        # rover-skid: SERVO1=ThrottleLeft, SERVO3=ThrottleRight, 1000..2000 trim 1500
+        return ((m.servo1_raw - 1500) / 500.0, (m.servo3_raw - 1500) / 500.0)
+
+    def SkidSteerHeavyMixer(self):
+        '''Check heavy-vehicle skid mixer (MOT_SS_DRV_MODE, MOT_SS_PIV_THR, MOT_SS_T2S_COEF)'''
+        model = "rover-skid"
+
+        self.customise_SITL_commandline([],
+                                        model=model,
+                                        defaults_filepath=self.model_defaults_filepath(model))
+
+        # outputs must follow the mixer directly
+        self.set_parameters({
+            "MOT_SLEWRATE": 0,
+            "PILOT_STEER_TYPE": 0,
+            "MOT_SS_DRV_MODE": 0,
+        })
+        steer_dz = self.get_parameter("RC1_DZ")
+        throttle_dz = self.get_parameter("RC3_DZ")
+
+        self.change_mode("MANUAL")
+        self.wait_ready_to_arm()
+        self.arm_vehicle()
+
+        tolerance = 3 / 500.0  # PWM rounding
+
+        def rc_to_control_in(pwm, dz, high):
+            # RC_Channel::pwm_to_angle_dz_trim with RCn_MIN=1000, RCn_TRIM=1500, RCn_MAX=2000
+            if pwm > 1500 + dz:
+                return int(high * (pwm - (1500 + dz)) / (2000 - (1500 + dz)))
+            if pwm < 1500 - dz:
+                return int(high * (pwm - (1500 - dz)) / ((1500 - dz) - 1000))
+            return 0
+
+        def stick(rc_steer, rc_throttle, steer_type):
+            '''throttle and steering (-1..1) from Mode::get_pilot_input, before normalisation'''
+            throttle = rc_to_control_in(rc_throttle, throttle_dz, 100) * 0.01
+            steering = rc_to_control_in(rc_steer, steer_dz, 4500) / 4500.0
+            if throttle < 0 and steer_type in (0, 2):
+                # PILOT_STEER_TYPE 0 and 2 reverse steering when backing up, 3 leaves it unchanged
+                steering = -steering
+            return (throttle, steering)
+
+        def normalised(throttle, steering):
+            '''Mode::get_pilot_desired_steering_and_throttle saturation scaling'''
+            saturation = abs(throttle) + abs(steering)
+            if saturation > 1:
+                return (throttle / saturation, steering / saturation)
+            return (throttle, steering)
+
+        def expected_mix(rc_steer, rc_throttle, piv_thr, coef, mode, steer_type):
+            '''mirror of the input path and AP_MotorsUGV::output_skid_steering'''
+            (stick_thr, stick_str) = stick(rc_steer, rc_throttle, steer_type)
+            if mode == 3:
+                # pilot input is not normalised in OUTER_THROTTLE mode
+                (throttle, steering) = (stick_thr, stick_str)
+            else:
+                (throttle, steering) = normalised(stick_thr, stick_str)
+            raw_left = throttle + steering
+            raw_right = throttle - steering
+            if mode == 0:
+                return (raw_left, raw_right)
+            if piv_thr > 0:
+                blend = min(max(1.0 - abs(throttle) / piv_thr, 0.0), 1.0)
+            else:
+                blend = 1.0 if throttle == 0 else 0.0
+            if mode == 3:
+                inner = throttle * (1 - min(abs(steering), 1.0) * (1 - coef))
+                if (steering < 0) == (throttle < 0):
+                    (drive_left, drive_right) = (throttle, inner)
+                else:
+                    (drive_left, drive_right) = (inner, throttle)
+                if blend > 0 and abs(throttle) + abs(steering) > 1:
+                    raise ValueError("Test setup: mixer saturation in mode 3 pivot zone is not modelled")
+            else:
+                drive_floor = throttle * coef
+                if throttle >= 0:
+                    drive_left = max(raw_left, drive_floor)
+                    drive_right = max(raw_right, drive_floor)
+                else:
+                    drive_left = min(raw_left, drive_floor)
+                    drive_right = min(raw_right, drive_floor)
+                if mode == 2:
+                    lift_left = drive_left - raw_left
+                    lift_right = drive_right - raw_right
+                    drive_left -= lift_right
+                    drive_right -= lift_left
+            return (blend * raw_left + (1 - blend) * drive_left,
+                    blend * raw_right + (1 - blend) * drive_right)
+
+        def check_case(name, rc_steer, rc_throttle, mode, coef=0.4, piv_thr=0.1, extra_check=None, steer_type=0):
+            self.start_subtest("%s (RC1=%u RC3=%u DRV_MODE=%u PIV_THR=%.2f T2S_COEF=%.2f PILOT_STEER_TYPE=%u)" %
+                               (name, rc_steer, rc_throttle, mode, piv_thr, coef, steer_type))
+            self.set_rc_from_map({1: rc_steer, 3: rc_throttle})
+
+            # stock mixer output, also validates the input path model
+            self.set_parameters({"MOT_SS_DRV_MODE": 0, "PILOT_STEER_TYPE": steer_type})
+            stock = self.get_skid_steer_outputs()
+            want_stock = expected_mix(rc_steer, rc_throttle, piv_thr, coef, 0, steer_type)
+            if abs(stock[0] - want_stock[0]) > tolerance or abs(stock[1] - want_stock[1]) > tolerance:
+                raise NotAchievedException("%s: stock got (%.3f, %.3f) want (%.3f, %.3f)" %
+                                           (name, stock[0], stock[1], want_stock[0], want_stock[1]))
+
+            self.set_parameters({"MOT_SS_PIV_THR": piv_thr, "MOT_SS_T2S_COEF": coef, "MOT_SS_DRV_MODE": mode})
+            (left, right) = self.get_skid_steer_outputs()
+            (want_left, want_right) = expected_mix(rc_steer, rc_throttle, piv_thr, coef, mode, steer_type)
+            self.progress("mode=%u steer_type=%u stick=(thr %.3f, str %.3f) stock=(%.3f, %.3f) got=(%.3f, %.3f) "
+                          "want=(%.3f, %.3f) pwm=(%u, %u)" %
+                          ((mode, steer_type) + stick(rc_steer, rc_throttle, steer_type) + stock +
+                           (left, right, want_left, want_right) +
+                           (1500 + 500 * left, 1500 + 500 * right)))
+            if abs(left - want_left) > tolerance or abs(right - want_right) > tolerance:
+                raise NotAchievedException("%s: got (%.3f, %.3f) want (%.3f, %.3f)" %
+                                           (name, left, right, want_left, want_right))
+            if extra_check is not None:
+                extra_check(stick(rc_steer, rc_throttle, steer_type), coef, stock, (left, right))
+            if steer_type == 3 and rc_steer != 1500:
+                # direction unchanged when backing up: right stick always rotates clockwise (left side faster)
+                if (left - right) * (rc_steer - 1500) <= 0:
+                    raise NotAchievedException("%s: right stick must rotate clockwise, got (%.3f, %.3f)" %
+                                               (name, left, right))
+            self.set_parameters({"MOT_SS_DRV_MODE": 0, "PILOT_STEER_TYPE": 0})
+
+        def same_as_stock(stick_in, coef, stock, out):
+            if abs(out[0] - stock[0]) > tolerance or abs(out[1] - stock[1]) > tolerance:
+                raise NotAchievedException("Output differs from stock mixer")
+
+        def pivot_allowed(stick_in, coef, stock, out):
+            same_as_stock(stick_in, coef, stock, out)
+            if not (out[0] > 0.2 and out[1] < -0.2):
+                raise NotAchievedException("Expected pivot turn at zero throttle")
+
+        def inner_not_reversed_fwd(stick_in, coef, stock, out):
+            throttle = (stock[0] + stock[1]) * 0.5
+            if stock[1] >= 0:
+                raise NotAchievedException("Test setup: stock inner side should reverse")
+            if out[1] < throttle * coef - tolerance:
+                raise NotAchievedException("Inner side %.3f below floor %.3f" % (out[1], throttle * coef))
+
+        def inner_not_forward_rev(stick_in, coef, stock, out):
+            throttle = (stock[0] + stock[1]) * 0.5
+            if stock[1] <= 0:
+                raise NotAchievedException("Test setup: stock inner side should go forward while reversing")
+            if out[1] > throttle * coef + tolerance:
+                raise NotAchievedException("Inner side %.3f above floor %.3f" % (out[1], throttle * coef))
+
+        def inner_stops(stick_in, coef, stock, out):
+            if abs(out[1]) > tolerance:
+                raise NotAchievedException("Inner side should stop with COEF=0, got %.3f" % out[1])
+
+        def floor_speeds_up(stick_in, coef, stock, out):
+            throttle = (stock[0] + stock[1]) * 0.5
+            if abs(out[1] - throttle * coef) > tolerance:
+                raise NotAchievedException("Inner side %.3f should be at floor %.3f" % (out[1], throttle * coef))
+            if (out[0] + out[1]) * 0.5 <= throttle + tolerance:
+                raise NotAchievedException("Mode 1 is expected to speed up in the turn")
+
+        def speed_kept(stick_in, coef, stock, out):
+            throttle = (stock[0] + stock[1]) * 0.5
+            if abs((out[0] + out[1]) * 0.5 - throttle) > tolerance:
+                raise NotAchievedException("Average %.3f should equal throttle %.3f" %
+                                           ((out[0] + out[1]) * 0.5, throttle))
+            inner = min(out, key=abs)
+            if abs(inner) < abs(throttle) * coef - tolerance or inner * throttle < 0:
+                raise NotAchievedException("Inner side %.3f below floor %.3f" % (inner, throttle * coef))
+
+        def outer_is_stick_throttle(stick_in, coef, stock, out):
+            (throttle, steering) = stick_in
+            outer = max(out, key=abs)
+            inner = min(out, key=abs)
+            want_inner = throttle * (1 - abs(steering) * (1 - coef))
+            if abs(outer - throttle) > tolerance:
+                raise NotAchievedException("Outer side %.3f should equal stick throttle %.3f" % (outer, throttle))
+            if abs(inner - want_inner) > tolerance:
+                raise NotAchievedException("Inner side %.3f should be %.3f" % (inner, want_inner))
+            # same turn direction as stock mixer
+            if (out[0] - out[1]) * (stock[0] - stock[1]) <= 0:
+                raise NotAchievedException("Turn direction differs from stock mixer")
+
+        # 0: disabled
+        check_case("disabled is stock", 2000, 1700, 0, extra_check=same_as_stock)
+
+        # 1: FLOOR
+        check_case("floor: straight ahead unchanged", 1500, 1800, 1, extra_check=same_as_stock)
+        check_case("floor: forward turn, inner floored", 1800, 1800, 1)
+        check_case("floor: hard turn, inner not reversed", 2000, 1700, 1, extra_check=inner_not_reversed_fwd)
+        check_case("floor: reverse turn, inner not forward", 1800, 1250, 1, extra_check=inner_not_forward_rev)
+        check_case("floor: pivot at zero throttle", 1800, 1500, 1, extra_check=pivot_allowed)
+        check_case("floor: pivot/drive blend zone", 1800, 1560, 1)
+        check_case("floor: COEF=0 inner side stops", 2000, 1700, 1, coef=0.0, extra_check=inner_stops)
+        check_case("floor: COEF=1 inner side holds throttle", 1800, 1800, 1, coef=1.0)
+        check_case("floor: full right speeds up", 1800, 1800, 1, coef=0.5, extra_check=floor_speeds_up)
+        check_case("floor: PIV_THR=0 pivots only at zero throttle", 1800, 1500, 1, piv_thr=0,
+                   extra_check=pivot_allowed)
+        check_case("floor: PIV_THR=0 drives straight away", 1800, 1560, 1, piv_thr=0)
+
+        # 2: SPEED_KEEP
+        check_case("speed keep: full right", 1800, 1800, 2, coef=0.5, extra_check=speed_kept)
+        check_case("speed keep: reverse", 1800, 1235, 2, coef=0.5, extra_check=speed_kept)
+        check_case("speed keep: pivot at zero throttle", 1800, 1500, 2, extra_check=pivot_allowed)
+
+        # 3: OUTER_THROTTLE, raw stick values
+        check_case("outer throttle: full throttle, full right", 2000, 2000, 3, coef=0.5,
+                   extra_check=outer_is_stick_throttle)
+        check_case("outer throttle: half throttle, full right", 2000, 1765, 3, coef=0.5,
+                   extra_check=outer_is_stick_throttle)
+        check_case("outer throttle: full throttle, half right", 1765, 2000, 3, coef=0.5,
+                   extra_check=outer_is_stick_throttle)
+        check_case("outer throttle: full throttle, slight right", 1577, 2000, 3, coef=0.5,
+                   extra_check=outer_is_stick_throttle)
+        check_case("outer throttle: reverse, full right", 2000, 1235, 3, coef=0.5,
+                   extra_check=outer_is_stick_throttle)
+        check_case("outer throttle: pivot at zero throttle", 1800, 1500, 3, extra_check=pivot_allowed)
+        check_case("outer throttle: pivot/drive blend zone", 1800, 1560, 3)
+
+        # PILOT_STEER_TYPE=3: steering direction unchanged when backing up
+        for mode in (1, 2, 3):
+            check_case("steer type 3: forward, full right", 2000, 1765, mode, coef=0.5, steer_type=3)
+            check_case("steer type 3: reverse, full right", 2000, 1235, mode, coef=0.5, steer_type=3)
+            check_case("steer type 3: reverse, full left", 1000, 1235, mode, coef=0.5, steer_type=3)
+            check_case("steer type 3: pivot at zero throttle", 1800, 1500, mode, steer_type=3,
+                       extra_check=pivot_allowed)
+        check_case("steer type 3: reverse, floor", 1800, 1250, 1, steer_type=3)
+        check_case("steer type 3: reverse, speed kept", 1800, 1235, 2, coef=0.5, steer_type=3,
+                   extra_check=speed_kept)
+        check_case("steer type 3: reverse, outer is stick throttle", 2000, 1235, 3, coef=0.5, steer_type=3,
+                   extra_check=outer_is_stick_throttle)
+        check_case("steer type 3: disabled is stock", 2000, 1235, 0, steer_type=3, extra_check=same_as_stock)
+
+        self.zero_throttle()
+        self.set_rc(1, 1500)
+        self.disarm_vehicle()
+
     def SlewRate(self):
         """Test Motor Slew Rate feature."""
         self.context_push()
@@ -7469,6 +7707,7 @@ return update()
             self.DataFlashOverMAVLink,
             self.DataFlash,
             self.SkidSteer,
+            self.SkidSteerHeavyMixer,
             self.PolyFence,
             self.SDPolyFence,
             self.PolyFenceAvoidance,

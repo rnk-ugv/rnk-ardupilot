@@ -141,20 +141,26 @@ const AP_Param::GroupInfo AP_MotorsUGV::var_info[] = {
 
     // @Param: SS_PIV_THR
     // @DisplayName: Skid Steer Pivot Throttle Threshold
-    // @Description: Absolute throttle (0..1) below which tank-style pivot turning is blended in. Above this threshold the inner side is constrained per MOT_SS_T2S_COEF so that neither wheel stops or reverses during a turn. Set to 0 to disable this mixer entirely and use stock skid-steer behaviour. Symmetric for forward and reverse throttle. Only applies to skid steering vehicles.
+    // @Description: Absolute throttle (0..1) below which tank-style pivot turning is blended in. At zero throttle the vehicle pivots like the stock mixer, at and above this threshold the selected MOT_SS_DRV_MODE is fully active. 0 = no blend zone, pivot only at exactly zero throttle. Symmetric for forward and reverse throttle. Only used when MOT_SS_DRV_MODE > 0.
     // @Range: 0.0 1.0
     // @Increment: 0.01
     // @User: Advanced
-    AP_GROUPINFO("SS_PIV_THR", 40, AP_MotorsUGV, _ss_pivot_thr, 0.0f),
+    AP_GROUPINFO("SS_PIV_THR", 40, AP_MotorsUGV, _ss_pivot_thr, 0.1f),
 
     // @Param: SS_T2S_COEF
     // @DisplayName: Skid Steer Throttle-to-Steer Coefficient
-    // @Description: Fraction of throttle preserved on the inner side when in drive mode (|throttle| above MOT_SS_PIV_THR). 0.0 = inner side may drop to zero (but not reverse). 0.5 = inner side stays at least at 50% of throttle. 1.0 = inner side equals throttle so steering has no effect. Useful on heavy vehicles to keep both sides pulling under load or on inclines. Only used when MOT_SS_PIV_THR > 0.
+    // @Description: Fraction of throttle the inner side keeps in a turn above MOT_SS_PIV_THR. 0.0 = inner side may drop to zero (but never reverses). 0.5 = inner side keeps at least half of throttle. 1.0 = inner side never slows down. In MOT_SS_DRV_MODE 3 this is the inner side fraction at full steering stick. Only used when MOT_SS_DRV_MODE > 0.
     // @Range: 0.0 1.0
     // @Increment: 0.05
     // @User: Advanced
-    AP_GROUPINFO("SS_T2S_COEF", 41, AP_MotorsUGV, _ss_t2s_coef, 0.0f),
+    AP_GROUPINFO("SS_T2S_COEF", 41, AP_MotorsUGV, _ss_t2s_coef, 0.4f),
 
+    // @Param: SS_DRV_MODE
+    // @DisplayName: Skid Steer Drive Mode
+    // @Description: Heavy-vehicle skid mixer. 0 = disabled, stock skid-steer mixer. 1 = inner side floored at throttle*MOT_SS_T2S_COEF, outer side untouched (vehicle speeds up in sharp turns). 2 = as 1 but the outer side is reduced by the same amount the inner side was lifted, so average speed equals throttle. 3 = outer side equals throttle stick, inner side slowed in proportion to steering stick down to throttle*MOT_SS_T2S_COEF at full steering; pilot throttle is not reduced by steering and no side ever exceeds throttle. Below MOT_SS_PIV_THR all modes blend into a stock pivot turn. Only applies to skid steering vehicles.
+    // @Values: 0:Disabled,1:Floor,2:SpeedKeep,3:OuterThrottle
+    // @User: Advanced
+    AP_GROUPINFO("SS_DRV_MODE", 42, AP_MotorsUGV, _ss_drv_mode, 0),
 
     AP_GROUPEND
 };
@@ -894,6 +900,10 @@ void AP_MotorsUGV::output_skid_steering(bool armed, float steering, float thrott
         throttle_scaled = lower_throttle_limit;
     }
 
+    // throttle and steering before saturation scaling, used by the heavy skid mixer
+    const float throttle_presat = throttle_scaled;
+    const float steering_presat = steering_scaled;
+
     // All throttle or all steering will now fit, check if they will both fit together
     const float max_output = throttle_scaled + fabsf(steering_scaled);
     const float min_output = throttle_scaled - fabsf(steering_scaled);
@@ -943,34 +953,59 @@ void AP_MotorsUGV::output_skid_steering(bool armed, float steering, float thrott
     }
 
     // add in throttle and steering
-    float motor_left;
-    float motor_right;
-    const float ss_pivot_thr = _ss_pivot_thr;
-    if (is_positive(ss_pivot_thr)) {
-        // Heavy-vehicle skid mixer: blend between tank (pivot) mode and drive mode.
-        // In drive mode each side is floored at throttle*COEF in the throttle direction
-        // so neither side stops or reverses during a turn -- both wheels keep pulling.
-        // Tank mode is fully active when throttle == 0 and phases out linearly as
+    float motor_left = throttle_scaled + steering_scaled;
+    float motor_right = throttle_scaled - steering_scaled;
+    const SkidDriveMode ss_drv_mode = (SkidDriveMode)_ss_drv_mode.get();
+    if (ss_drv_mode == SkidDriveMode::FLOOR ||
+        ss_drv_mode == SkidDriveMode::SPEED_KEEP ||
+        ss_drv_mode == SkidDriveMode::OUTER_THROTTLE) {
+        // Heavy-vehicle skid mixer (MOT_SS_DRV_MODE): blend between a stock pivot turn
+        // and a drive mix in which neither side stops or reverses during a turn:
+        //   FLOOR:          each side floored at throttle*COEF, outer side untouched
+        //   SPEED_KEEP:     as FLOOR, the inner-side lift is taken off the outer side so (L+R)/2 == throttle
+        //   OUTER_THROTTLE: outer side == throttle, inner side scaled down with |steering| to throttle*COEF.
+        //                   Uses throttle and steering before saturation scaling; the pilot input is
+        //                   not normalised either (see pilot_input_normalisation_disabled())
+        // The pivot turn is fully active at zero throttle and phases out linearly as
         // |throttle| approaches MOT_SS_PIV_THR. Symmetric for forward and reverse.
         const float ss_coef = constrain_float(_ss_t2s_coef, 0.0f, 1.0f);
-        const float raw_left = throttle_scaled + steering_scaled;
-        const float raw_right = throttle_scaled - steering_scaled;
-        const float drive_floor = throttle_scaled * ss_coef;
         float drive_left;
         float drive_right;
-        if (!is_negative(throttle_scaled)) {
-            drive_left  = MAX(raw_left,  drive_floor);
-            drive_right = MAX(raw_right, drive_floor);
+        if (ss_drv_mode == SkidDriveMode::OUTER_THROTTLE) {
+            // outer side is the one stock mixing drives harder: left when steering and throttle have the same sign
+            const float inner = throttle_presat * (1.0f - MIN(fabsf(steering_presat), 1.0f) * (1.0f - ss_coef));
+            if (is_negative(steering_presat) == is_negative(throttle_presat)) {
+                drive_left = throttle_presat;
+                drive_right = inner;
+            } else {
+                drive_left = inner;
+                drive_right = throttle_presat;
+            }
         } else {
-            drive_left  = MIN(raw_left,  drive_floor);
-            drive_right = MIN(raw_right, drive_floor);
+            const float drive_floor = throttle_scaled * ss_coef;
+            if (!is_negative(throttle_scaled)) {
+                drive_left  = MAX(motor_left,  drive_floor);
+                drive_right = MAX(motor_right, drive_floor);
+            } else {
+                drive_left  = MIN(motor_left,  drive_floor);
+                drive_right = MIN(motor_right, drive_floor);
+            }
+            if (ss_drv_mode == SkidDriveMode::SPEED_KEEP) {
+                const float lift_left = drive_left - motor_left;
+                const float lift_right = drive_right - motor_right;
+                drive_left -= lift_right;
+                drive_right -= lift_left;
+            }
         }
-        const float blend = constrain_float(1.0f - (fabsf(throttle_scaled) / ss_pivot_thr), 0.0f, 1.0f);
-        motor_left  = blend * raw_left  + (1.0f - blend) * drive_left;
-        motor_right = blend * raw_right + (1.0f - blend) * drive_right;
-    } else {
-        motor_left  = throttle_scaled + steering_scaled;
-        motor_right = throttle_scaled - steering_scaled;
+        const float ss_pivot_thr = _ss_pivot_thr;
+        float blend;
+        if (is_positive(ss_pivot_thr)) {
+            blend = constrain_float(1.0f - (fabsf(throttle_presat) / ss_pivot_thr), 0.0f, 1.0f);
+        } else {
+            blend = is_zero(throttle_presat) ? 1.0f : 0.0f;
+        }
+        motor_left  = blend * motor_left  + (1.0f - blend) * drive_left;
+        motor_right = blend * motor_right + (1.0f - blend) * drive_right;
     }
 
     // Apply asymmetry correction
